@@ -2,8 +2,12 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { paymentHashFromPreimage } from "@lightninglabs/aperture-core/util";
 import { createPayingFetch } from "./payingFetch.js";
 import { MockInvoicePayer } from "../payer/interface.js";
-import type { CachedToken, TokenStore } from "../cache/tokenCache.js";
-import type { ClientReceipt } from "../cache/receiptCache.js";
+import {
+  TokenCache,
+  type CachedToken,
+  type TokenStore,
+} from "../cache/tokenCache.js";
+import { ReceiptCache, type ClientReceipt } from "../cache/receiptCache.js";
 
 const PREIMAGE = "ab".repeat(32);
 
@@ -412,5 +416,199 @@ describe("payingFetch malformed preimage", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe("concurrent L402 requests", () => {
+  const URL_UNDER_TEST = "https://api.example.com/infer";
+
+  /** A wallet that counts payments and returns a new preimage for each. */
+  function countingPayer() {
+    let paid = 0;
+    const payInvoice = vi.fn(async (input: { amountSat: number }) => {
+      paid += 1;
+      return {
+        preimageHex: paid.toString(16).padStart(64, "0"),
+        amountPaidSat: input.amountSat,
+      };
+    });
+    return { payInvoice };
+  }
+
+  /**
+   * A seller that challenges a request with no token and serves one that has
+   * it. Returns the Authorization header of every request it saw.
+   */
+  function stubSeller(
+    accepts: (authorization: string) => boolean = () => true,
+  ): Array<string | null> {
+    const seen: Array<string | null> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const request = input as Request;
+        request.signal.throwIfAborted();
+        const authorization = request.headers.get("Authorization");
+        seen.push(authorization);
+        return authorization !== null && accepts(authorization)
+          ? new Response("ok", { status: 200 })
+          : challengeResponse();
+      }),
+    );
+    return seen;
+  }
+
+  it("pays once no matter how many first requests race in", async () => {
+    const seen = stubSeller();
+    const payer = countingPayer();
+    const receiptCache = new ReceiptCache();
+    const assertAllowed = vi.fn(async () => {});
+    const client = createPayingFetch({
+      payer,
+      receiptCache,
+      buyerPolicy: { assertAllowed },
+    });
+
+    const responses = await Promise.all(
+      Array.from({ length: 6 }, () => client(URL_UNDER_TEST)),
+    );
+
+    expect(responses.map((r) => r.status)).toEqual(Array(6).fill(200));
+    expect(payer.payInvoice).toHaveBeenCalledTimes(1);
+    expect(receiptCache.size).toBe(1);
+
+    // WindowBudgetPolicy counts what it approves, so asking it once per
+    // waiting request would use up budget nobody spent.
+    expect(assertAllowed).toHaveBeenCalledTimes(1);
+
+    // Six challenges, then six retries that all carry the same token.
+    expect(seen).toHaveLength(12);
+    expect(new Set(seen.slice(6)).size).toBe(1);
+  });
+
+  it("shares a payment on the cache key, caller's routeId included", async () => {
+    stubSeller();
+    const payer = countingPayer();
+    const client = createPayingFetch({ payer });
+
+    await Promise.all([
+      client(URL_UNDER_TEST, { routeId: "model-a" }),
+      client(`${URL_UNDER_TEST}/other`, { routeId: "model-a" }),
+      client(URL_UNDER_TEST, { routeId: "model-b" }),
+      client(URL_UNDER_TEST, { routeId: "model-a", method: "POST" }),
+    ]);
+
+    // One each for GET model-a, GET model-b, and POST model-a.
+    expect(payer.payInvoice).toHaveBeenCalledTimes(3);
+  });
+
+  it("uses a token bought while its own 402 was still on the way", async () => {
+    // The slow request misses the cache, and by the time its 402 lands the
+    // fast one has paid and nothing is in flight any more.
+    let releaseSlow = (): void => {};
+    const slow = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const request = input as Request;
+        if (request.headers.has("Authorization")) {
+          return new Response("ok", { status: 200 });
+        }
+        if (request.headers.has("X-Slow")) await slow;
+        return challengeResponse();
+      }),
+    );
+
+    const payer = countingPayer();
+    const client = createPayingFetch({ payer });
+
+    const late = client(URL_UNDER_TEST, { headers: { "X-Slow": "1" } });
+    await client(URL_UNDER_TEST);
+    releaseSlow();
+
+    expect((await late).status).toBe(200);
+    expect(payer.payInvoice).toHaveBeenCalledTimes(1);
+  });
+
+  it("replaces a refused token once for every request that carried it", async () => {
+    const spent: CachedToken = {
+      macaroonB64: "c3BlbnQ=",
+      preimageHex: PREIMAGE,
+      expiresAt: "2099-01-01T00:00:00Z",
+    };
+    const tokenCache = new TokenCache();
+    tokenCache.put(
+      TokenCache.cacheKey("https://api.example.com", "/infer", "GET"),
+      spent,
+    );
+    stubSeller((authorization) => !authorization.includes(spent.macaroonB64));
+
+    const payer = countingPayer();
+    const client = createPayingFetch({ payer, tokenCache });
+
+    const responses = await Promise.all([
+      client(URL_UNDER_TEST),
+      client(URL_UNDER_TEST),
+      client(URL_UNDER_TEST),
+    ]);
+
+    expect(responses.map((r) => r.status)).toEqual([200, 200, 200]);
+    expect(payer.payInvoice).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets a later request pay after a shared payment fails", async () => {
+    stubSeller();
+    const payer = countingPayer();
+    payer.payInvoice.mockRejectedValueOnce(new Error("no route"));
+    const client = createPayingFetch({ payer });
+
+    // A failed payment may still settle, so the waiting request takes the
+    // error rather than trying an invoice of its own.
+    const results = await Promise.allSettled([
+      client(URL_UNDER_TEST),
+      client(URL_UNDER_TEST),
+    ]);
+    expect(results.map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(payer.payInvoice).toHaveBeenCalledTimes(1);
+
+    expect((await client(URL_UNDER_TEST)).status).toBe(200);
+    expect(payer.payInvoice).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not fail the others when the request that was paying is aborted", async () => {
+    // The first request is aborted while the policy is still deciding, so
+    // it never pays. The two waiting on it did nothing wrong, and need one
+    // payment between them.
+    stubSeller();
+    const controller = new AbortController();
+    const assertAllowed = vi.fn(async () => {});
+    assertAllowed.mockImplementationOnce(async () => {
+      // Let the other requests get as far as waiting first.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      controller.abort();
+    });
+    const payer = countingPayer();
+    const client = createPayingFetch({
+      payer,
+      buyerPolicy: { assertAllowed },
+    });
+
+    const [aborted, ...others] = await Promise.allSettled([
+      client(URL_UNDER_TEST, { signal: controller.signal }),
+      client(URL_UNDER_TEST),
+      client(URL_UNDER_TEST),
+    ]);
+
+    expect(aborted).toMatchObject({
+      status: "rejected",
+      reason: { name: "AbortError" },
+    });
+    expect(others).toMatchObject([
+      { status: "fulfilled", value: { status: 200 } },
+      { status: "fulfilled", value: { status: 200 } },
+    ]);
+    expect(payer.payInvoice).toHaveBeenCalledTimes(1);
   });
 });

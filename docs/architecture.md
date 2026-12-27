@@ -123,6 +123,8 @@ flowchart TD
 5. **Record.** `paymentHashFromPreimage` derives `sha256(preimage)`. A `Promise.allSettled` writes the `ClientReceipt` and the `CachedToken`. A rejected write is logged and does not abort the call, because the credential is already in hand.
 6. **Retry.** `attachL402Header` builds `Authorization: L402 <macaroon>:<preimage>` and the loop calls `fetch` once. The caller gets that response.
 
+Steps 2 to 5 run at most once at a time per token cache key. A request that needs a token while another is buying one waits for that purchase and goes straight to step 6. The payer's challenge is the one that is paid, and the policy is asked only about that payment. If the purchase fails, every request waiting on it gets the error. If the paying request is aborted before step 4, one of the waiting requests takes over with its own challenge.
+
 ### Policies
 
 `BuyerPolicy` is a one-method interface in core. `BudgetCapPolicy` rejects an amount above a per-request cap, `WindowBudgetPolicy` tracks spend within a time window, `HostAllowlistPolicy` and `RouteAllowlistPolicy` check sets, and `CompositeBuyerPolicy` requires all of its members to pass. `ManualApprovalPolicy` in the client package calls a user-supplied async function. `WindowBudgetPolicy` adds the amount to its counter at assertion time, so a payment that later fails still counts against the window.
@@ -347,6 +349,7 @@ Both halves run on a JavaScript event loop, so no lock protects any of the state
 | Owner | State | Rule |
 | --- | --- | --- |
 | One `payingFetch` call | Buffered body, rebuilt `Request`s, `PaymentBudget` | Local to the call. |
+| `createPayingFetch` | `inFlightTokens` | Keyed by token cache key; a second caller awaits the existing L402 purchase. |
 | `SessionManager` | `inFlightDeposit`, `inFlightClose`, `inFlightHandshake`, `handshakeRelease` | Keyed by session key; a second caller awaits the existing promise. |
 | `SessionManager` | `SessionRecord` in the `SessionStore` | Read-modify-write through `store.put` without a lock, so a store shared between processes can lose an update. |
 | `TokenCache`, `CredentialCache`, `ReceiptCache`, `SessionCache` | A `Map` each | Single process. |
@@ -356,7 +359,7 @@ Both halves run on a JavaScript event loop, so no lock protects any of the state
 
 Three consequences matter to a caller.
 
-- **Only session deposits coalesce.** Two simultaneous requests with no cached L402 token each reach `runL402Flow` and each pay.
+- **L402 purchases and session deposits coalesce, charges do not.** A charge buys one response, so two simultaneous requests that take a charge offer each pay. Coalescing covers one `createPayingFetch` instance: two instances, or two processes sharing a `TokenStore`, can still each buy a token.
 - **A thrown error after payment does not mean no payment.** The credential and receipt are stored before the retry. A caller that sees an exception from a paid retry can call `payingFetch` again and will present the stored credential.
 - **Receipt emission may be dropped.** `waitUntil` lets the runtime finish the write after the response, but a `writeReceipt` that throws inside the promise is not reported to the buyer or retried.
 
