@@ -55,6 +55,7 @@ many requests.
 - A challenge is echoed back byte for byte. The server recomputes its HMAC over those parameters, so anything the client rewrites is a credential the server refuses.
 - A session id is derived from the preimage the wallet obtained, never read out of the challenge. `sha256(preimage)` is the payment hash, and a challenge that names a different one was describing a different invoice.
 - Under a session the budget policy is asserted on the deposit at open and top-up, not per request: that is where the money moves, and a bearer request costs nothing at the wallet.
+- L402 purchases coalesce on the token cache key, a caller-supplied `routeId` included. Concurrent requests that all need a token buy one between them.
 - Opens and top-ups coalesce on the session key. Concurrent requests that all need a session buy one deposit between them.
 - A session offer is declined when there is no `ReturnInvoiceMinter`, because a deposit with nowhere for the remainder to go is a deposit that cannot come back.
 - The local balance is an estimate. The server prices metered work post hoc, and its number replaces the estimate whenever the two disagree.
@@ -66,7 +67,7 @@ many requests.
 - `src/challenge/amountSafety.test.ts` — Bounding the outflow: stated price versus invoice amount, undecodable and amountless invoices
 - `src/cache/tokenCache.test.ts`, `src/cache/credentialCache.test.ts` — Store, retrieve, expiry eviction, cache key scoping
 - `src/fetch/retry.test.ts` — Authorization attachment, idempotency key generation and preservation
-- `src/fetch/payingFetch.test.ts` — L402 loop: body replay, double-pay guard, post-payment store failures
+- `src/fetch/payingFetch.test.ts` — L402 loop: body replay, double-pay guard, post-payment store failures, concurrent requests sharing one payment
 - `src/fetch/mppFetch.test.ts` — The Payment loop end to end against a stub seller: charge, session open, bearer, top-up, close, recovery from each problem type, concurrency, and coexistence with L402
 - `src/mpp/challenge.test.ts`, `src/mpp/credential.test.ts`, `src/mpp/receipt.test.ts` — Offer parsing and selection, credential echo fidelity, receipt checking
 - `src/mpp/sessionManager.test.ts` — The state machine: deposit coalescing, payment-hash derivation, policy assertion, refunds, close ordering

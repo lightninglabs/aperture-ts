@@ -23,7 +23,7 @@
 import type { BuyerPolicy, InvoicePayer } from "@lightninglabs/aperture-core";
 import { splitChallenges } from "@lightninglabs/aperture-core/mpp";
 import { paymentHashFromPreimage } from "@lightninglabs/aperture-core/util";
-import { parse402Response } from "../challenge/parse402.js";
+import { parse402Response, type L402Challenge } from "../challenge/parse402.js";
 import { requireBoundedAmount } from "../challenge/amountSafety.js";
 import {
   TokenCache,
@@ -153,6 +153,7 @@ export function createPayingFetch(config: PayingFetchConfig): PayingFetch {
   const tokenCache = config.tokenCache ?? new TokenCache();
   const receiptCache = config.receiptCache ?? new ReceiptCache();
   const credentialCache = config.mpp?.credentialCache ?? new CredentialCache();
+  const inFlightTokens: InFlightTokens = new Map();
 
   const sessions = new SessionManager({
     payer: config.payer,
@@ -317,6 +318,8 @@ export function createPayingFetch(config: PayingFetchConfig): PayingFetch {
       cacheKey,
       tokenCache,
       receiptCache,
+      inFlightTokens,
+      refusedToken: attached.token,
       response: firstResponse,
       assertNotAborted,
     });
@@ -386,6 +389,9 @@ interface AttachedCredential {
 
   /** Whether the credential came out of the paid-credential cache. */
   fromCredentialCache: boolean;
+
+  /** The L402 token the request carries, when it carries one. */
+  token: CachedToken | null;
 }
 
 /**
@@ -418,6 +424,7 @@ async function attachExistingCredential(input: {
       session: null,
       presentation: null,
       fromCredentialCache: true,
+      token: null,
     };
   }
 
@@ -433,6 +440,7 @@ async function attachExistingCredential(input: {
       session: null,
       presentation: null,
       fromCredentialCache: false,
+      token,
     };
   }
 
@@ -448,6 +456,7 @@ async function attachExistingCredential(input: {
       session,
       presentation,
       fromCredentialCache: false,
+      token: null,
     };
   }
 
@@ -456,14 +465,17 @@ async function attachExistingCredential(input: {
     session: null,
     presentation: null,
     fromCredentialCache: false,
+    token: null,
   };
 }
 
 /**
- * The original L402 buyer loop, unchanged in behavior and moved here so the
- * two protocols read as siblings rather than as one wrapped in the other.
+ * L402 purchases in flight, keyed by token cache key. A purchase resolves to
+ * null when the request making it was aborted before any money moved.
  */
-async function runL402Flow(input: {
+type InFlightTokens = Map<string, Promise<CachedToken | null>>;
+
+interface L402FlowInput {
   config: PayingFetchConfig;
   request: Request;
   url: URL;
@@ -471,12 +483,88 @@ async function runL402Flow(input: {
   cacheKey: string;
   tokenCache: TokenStore;
   receiptCache: ReceiptStore;
+  inFlightTokens: InFlightTokens;
+
+  /** The cached token the server just refused, when one was attached. */
+  refusedToken: CachedToken | null;
+
   response: Response;
   assertNotAborted: () => void;
-}): Promise<Response> {
-  const { config, request, bodyBytes, tokenCache, receiptCache } = input;
+}
 
+/**
+ * The L402 buyer loop: get a token for the challenge and retry once with it.
+ *
+ * Requests that need a token for the same cache key at the same time share
+ * one payment. Whatever the retry returns is what the caller gets, whether
+ * or not this request was the one that paid.
+ */
+async function runL402Flow(input: L402FlowInput): Promise<Response> {
   const challenge = await parse402Response(input.response);
+
+  let token: CachedToken | null = null;
+  while (token === null) {
+    const inFlight = input.inFlightTokens.get(input.cacheKey);
+    if (inFlight !== undefined) {
+      // An error from the shared purchase is this request's error too. The
+      // payment may still settle, so paying another invoice is not safe. A
+      // null means the paying request was aborted first, so go round again.
+      token = await inFlight;
+      continue;
+    }
+
+    const purchase = obtainToken(input, challenge).finally(() => {
+      input.inFlightTokens.delete(input.cacheKey);
+    });
+    input.inFlightTokens.set(input.cacheKey, purchase);
+
+    token = await purchase;
+    if (token === null) input.assertNotAborted();
+  }
+
+  return fetch(
+    attachL402Header(
+      input.request,
+      token.macaroonB64,
+      token.preimageHex,
+      input.bodyBytes,
+    ),
+  );
+}
+
+/**
+ * Return a token bought since this request read the cache, or pay for one.
+ *
+ * The cache is read again because a purchase can start and finish while this
+ * request's 402 is still on the way. The token the server just refused does
+ * not count: that one has to be replaced.
+ */
+async function obtainToken(
+  input: L402FlowInput,
+  challenge: L402Challenge,
+): Promise<CachedToken | null> {
+  const cached = await input.tokenCache.get(input.cacheKey);
+  if (
+    cached !== null &&
+    cached !== undefined &&
+    (cached.macaroonB64 !== input.refusedToken?.macaroonB64 ||
+      cached.preimageHex !== input.refusedToken.preimageHex)
+  ) {
+    return cached;
+  }
+
+  return payForToken(input, challenge);
+}
+
+/**
+ * Pay the challenge's invoice, then record the receipt and cache the token.
+ * Returns null, with nothing spent, when the caller has already aborted.
+ */
+async function payForToken(
+  input: L402FlowInput,
+  challenge: L402Challenge,
+): Promise<CachedToken | null> {
+  const { config, request, tokenCache, receiptCache } = input;
 
   // Refuse to pay any invoice whose outflow cannot be bounded, whether
   // because the amount would not decode or because the invoice carries no
@@ -495,8 +583,9 @@ async function runL402Flow(input: {
 
   // Re-check the abort signal: the caller may have aborted while the policy
   // was resolving, and the wallet must not spend on a request that has
-  // already been abandoned.
-  input.assertNotAborted();
+  // already been abandoned. This is a null rather than a throw because the
+  // abort belongs to this caller, not to the requests waiting on it.
+  if (request.signal.aborted) return null;
 
   const payment = await config.payer.payInvoice({
     invoice: challenge.invoice,
@@ -550,11 +639,5 @@ async function runL402Flow(input: {
     }
   }
 
-  const retryRequest = attachL402Header(
-    request,
-    challenge.macaroon,
-    payment.preimageHex,
-    bodyBytes,
-  );
-  return fetch(retryRequest);
+  return token;
 }
